@@ -1,8 +1,6 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 
-//TODO: Check for problematic delay() 's
-
 // ======================= 7-SEG PINS =======================
 const int SEG_A  = 25;
 const int SEG_B  = 13;
@@ -155,18 +153,47 @@ void _ledcWriteUs(int pin, int us) {
 }
 
 void writeMicroseconds(int pin, int us) {
-  // Anti-stiction kick: if target is in the low-forward dead zone (1501–1550),
-  // briefly pulse to 1550 for 100ms first to overcome static friction,
-  // then settle at the desired value.
-  if (us >= 1501 && us < 1550) {
-    _ledcWriteUs(pin, 1550);
-    delay(100);
+  // Anti-stiction kick: pulse a stronger value for 100ms non-blocking,
+  // then settle at the desired value via tickStiction() in loop().
+  StictionState &s = (pin == escPin1) ? stiction1 : stiction2;
+  if (us >= 1501 && us <= 1550) {
+    // Low-forward dead zone — kick to 1550 first
+    startStictionKick(s, pin, 1550, us);
+  } else if (us >= 1450 && us <= 1499) {
+    // Low-reverse dead zone — kick to 1450 first
+    startStictionKick(s, pin, 1450, us);
+  } else {
+    s.active = false;  // cancel any pending kick if a new command arrives
+    _ledcWriteUs(pin, us);
   }
-  if (us > 1450 && us <= 1499) {
-    _ledcWriteUs(pin, 1450):
-    delay(100)
+}
+
+// ======================= STICTION STATE =======================
+// Non-blocking anti-stiction kick state machine.
+// When a stiction kick is needed, we record the pin, target us, and the
+// time the kick started. loop() calls tickStiction() each iteration.
+struct StictionState {
+  bool     active    = false;
+  int      pin       = 0;
+  int      targetUs  = 0;
+  unsigned long startMs = 0;
+};
+StictionState stiction1, stiction2;  // one per motor
+
+void startStictionKick(StictionState &s, int pin, int kickUs, int targetUs) {
+  s.active   = true;
+  s.pin      = pin;
+  s.targetUs = targetUs;
+  s.startMs  = millis();
+  _ledcWriteUs(pin, kickUs);
+}
+
+// Call every loop iteration
+void tickStiction(StictionState &s) {
+  if (s.active && (millis() - s.startMs >= 100)) {
+    _ledcWriteUs(s.pin, s.targetUs);
+    s.active = false;
   }
-  _ledcWriteUs(pin, us);
 }
 
 // ======================= STATE =======================
@@ -253,20 +280,27 @@ void callback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
+// Non-blocking reconnect: attempts one connection per call, rate-limited to
+// once every 2 seconds. Call from loop() — does not block.
 void reconnect() {
-  int attempts = 0;
-  while(!client.connected() && attempts < 10) {
-    Serial.print("MQTT connect...");
-    if(client.connect("esp32", mqtt_user, mqtt_password)) {
-      Serial.println("OK");
-      client.subscribe(TOPIC_ALARM);
-      client.subscribe(TOPIC_CONTROL);
-      client.subscribe(TOPIC_CURRENT_TIME);
-    } else {
-      Serial.printf("fail rc=%d retry\n", client.state());
-      delay(2000);
-      attempts++;
-    }
+  static unsigned long lastAttempt = 0;
+  static int attempts = 0;
+
+  if (client.connected()) { attempts = 0; return; }
+  if (attempts >= 10) return;
+  if (millis() - lastAttempt < 2000) return;
+
+  lastAttempt = millis();
+  Serial.print("MQTT connect...");
+  if (client.connect("esp32", mqtt_user, mqtt_password)) {
+    Serial.println("OK");
+    client.subscribe(TOPIC_ALARM);
+    client.subscribe(TOPIC_CONTROL);
+    client.subscribe(TOPIC_CURRENT_TIME);
+    attempts = 0;
+  } else {
+    Serial.printf("fail rc=%d retry\n", client.state());
+    attempts++;
   }
 }
 
