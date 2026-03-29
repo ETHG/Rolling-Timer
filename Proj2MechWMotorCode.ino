@@ -1,0 +1,346 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+//TODO: Check for problematic delay() 's
+
+// ======================= 7-SEG PINS =======================
+const int SEG_A  = 25;
+const int SEG_B  = 13;
+const int SEG_C  = 4;
+const int SEG_D  = 17;
+const int SEG_E  = 5;
+const int SEG_F  = 26;
+const int SEG_G  = 2;
+const int SEG_DP = 16;
+
+const int DIG1 = 33;
+const int DIG2 = 27;
+const int DIG3 = 14;
+const int DIG4 = 15;
+
+// ======================= OTHER HARDWARE =======================
+const int BUZZER_PIN   = 19;
+const int STOP_BTN_PIN = 23;
+
+const int escPin1 = 18;
+const int escPin2 = 19;
+const int freq = 50;       // 50 Hz for RC ESC
+const int resolution = 16; // duty 0..65535
+
+
+// ======================= WIFI / MQTT =======================
+const char *ssid          = "NetworkSpot";
+const char *password      = "passdog11!";
+const char *mqtt_user     = "sylvester@eley.dk";
+const char *mqtt_password = "sylle123";
+const char *mqtt_broker   = "maqiatto.com";
+
+WiFiClient espcli;
+PubSubClient client(espcli);
+String client_id;
+
+const char *TOPIC_ALARM   = "sylvester@eley.dk/alarm";
+const char *TOPIC_CONTROL = "sylvester@eley.dk/control";
+const char *TOPIC_CURRENT_TIME = "sylvester@eley.dk/current_time";
+
+// Current time tracking
+int currentHH = -1;
+int currentMM = 0;
+unsigned long timeReceivedAt = 0;
+
+// ======================= FONT =======================
+const uint8_t DIGITS_FONT[10] = {
+  0b11111100,0b01100000,0b11011010,0b11110010,0b01100110,
+  0b10110110,0b10111110,0b11100000,0b11111110,0b11110110
+};
+
+const uint8_t SEG_BLANK = 0b00000000;
+const uint8_t SEG_DASH  = 0b00000010;
+
+// Letter font constants (F_ prefix to avoid clash with pin names)
+const uint8_t F_O = 0b11111100;
+const uint8_t F_S = 0b10110110;
+const uint8_t F_t = 0b00011110;
+const uint8_t F_P = 0b11001110;
+const uint8_t F_d = 0b01111010;
+const uint8_t F_n = 0b00101010;
+const uint8_t F_E = 0b10011110;
+const uint8_t F_L = 0b00011100;
+const uint8_t F_r = 0b00001010;
+const uint8_t F_c = 0b10011100;
+const uint8_t F_i = 0b00100000;
+const uint8_t F_F = 0b10001110;
+const uint8_t F_W = 0b01111100;
+
+// ======================= DISPLAY =======================
+volatile uint8_t dispBuf[4] = {0};
+volatile bool    dispDP[4]  = {0};
+
+const int segPins[8] = {SEG_A,SEG_B,SEG_C,SEG_D,SEG_E,SEG_F,SEG_G,SEG_DP};
+const int digPins[4] = {DIG1,DIG2,DIG3,DIG4};
+
+hw_timer_t *muxTimer = NULL;
+volatile int currentDigit = 0;
+
+void ARDUINO_ISR_ATTR onMuxTimer() {
+  for(int i = 0; i < 4; i++) digitalWrite(digPins[i], HIGH);
+
+  uint8_t s = dispBuf[currentDigit];
+
+  digitalWrite(SEG_A,  (s >> 7) & 1);
+  digitalWrite(SEG_B,  (s >> 6) & 1);
+  digitalWrite(SEG_C,  (s >> 5) & 1);
+  digitalWrite(SEG_D,  (s >> 4) & 1);
+  digitalWrite(SEG_E,  (s >> 3) & 1);
+  digitalWrite(SEG_F,  (s >> 2) & 1);
+  digitalWrite(SEG_G,  (s >> 1) & 1);
+  digitalWrite(SEG_DP, dispDP[currentDigit]);
+
+  digitalWrite(digPins[currentDigit], LOW);
+  currentDigit = (currentDigit + 1) & 3;
+}
+
+// ======================= DISPLAY FUNCS =======================
+void showRaw(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  dispBuf[0]=a; dispBuf[1]=b; dispBuf[2]=c; dispBuf[3]=d;
+}
+
+void showDashes() {
+  showRaw(SEG_DASH, SEG_DASH, SEG_DASH, SEG_DASH);
+}
+
+void showStop()   {
+  showRaw(F_S, F_t, F_O, F_P);
+}
+
+void showDone()   {
+  showRaw(F_d, F_O, F_n, F_E); 
+}
+
+void showAlarm()  { 
+  showRaw(DIGITS_FONT[8], F_L, DIGITS_FONT[8], F_r);
+}
+
+void showTime(int a, int b) {
+  dispBuf[0] = DIGITS_FONT[a / 10];
+  dispBuf[1] = DIGITS_FONT[a % 10];
+  dispBuf[2] = DIGITS_FONT[b / 10];
+  dispBuf[3] = DIGITS_FONT[b % 10];
+  dispDP[0]=false; dispDP[1]=true; dispDP[2]=false; dispDP[3]=false;
+}
+
+
+// ======================= MOTOR FUNCS =======================
+// Accepts either:
+//   - Integer speed: -9 (full reverse) to 9 (full forward), 0 = neutral
+//     maps to 1300us (-9), 1500us (0), 1700us (9)
+//   - Direct microseconds: 1300–1700 (detected when value is in that range)
+void motorSpeed(int motor, int speedOrUs) {
+  int us;
+  if (speedOrUs >= 1300 && speedOrUs <= 1700) {
+    // Treat as direct microsecond value
+    us = speedOrUs;
+  } else {
+    int speed = constrain(speedOrUs, -9, 9);
+    us = map(speed, -9, 9, 1300, 1700);
+  }
+  int pin = (motor == 1) ? escPin1 : escPin2;
+  writeMicroseconds(pin, us);
+}
+
+void _ledcWriteUs(int pin, int us) {
+  uint32_t maxDuty = (1UL << resolution) - 1;
+  uint32_t duty = (uint32_t)(((uint64_t)us * maxDuty) / 20000UL);
+  ledcWrite(pin, duty);
+}
+
+void writeMicroseconds(int pin, int us) {
+  // Anti-stiction kick: if target is in the low-forward dead zone (1501–1550),
+  // briefly pulse to 1550 for 100ms first to overcome static friction,
+  // then settle at the desired value.
+  if (us >= 1501 && us < 1550) {
+    _ledcWriteUs(pin, 1550);
+    delay(100);
+  }
+  if (us > 1450 && us <= 1499) {
+    _ledcWriteUs(pin, 1450):
+    delay(100)
+  }
+  _ledcWriteUs(pin, us);
+}
+
+// ======================= STATE =======================
+unsigned long startTime;
+bool alarmActive = false;
+
+// ======================= WIFI CONNECT =======================
+void connectWiFi() {
+  // Show "conn" while connecting
+  showRaw(F_c, F_O, F_n, F_n);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  unsigned long start = millis();
+  int dot = 0;
+
+  while (WiFi.status() != WL_CONNECTED) {
+    // Animate a spinning dash across the 4 digits
+    uint8_t frame[4] = {SEG_BLANK, SEG_BLANK, SEG_BLANK, SEG_BLANK};
+    frame[dot % 4] = SEG_DASH;
+    showRaw(frame[0], frame[1], frame[2], frame[3]);
+    dot++;
+    delay(300);
+
+    // Timeout after 15 seconds — show "Err" and continue anyway
+    if (millis() - start > 15000) {
+      showRaw(F_E, F_r, F_r, SEG_BLANK);
+      delay(2000);
+      return;
+    }
+  }
+
+  // Connected — briefly flash dashes then clear
+  showDashes();
+  delay(500);
+  Serial.print("WiFi connected: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ======================= MQTT =======================
+
+//TODO: Why is there topic alarm and topic control that do the same thing? Work out parsing..
+void callback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for(unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  Serial.printf("MQTT [%s] %s\n", topic, msg.c_str());
+
+  if(String(topic) == TOPIC_ALARM) {
+    if(msg == "on")  {
+      alarmActive = true;
+      showAlarm();
+      digitalWrite(BUZZER_PIN, HIGH);
+      // TODO: Determine if we want more intresting motor logic
+      motorSpeed(1, 1);
+      motorSpeed(2, 1);
+    }
+    if(msg == "off") {
+      alarmActive = false;
+      showDone();
+      digitalWrite(BUZZER_PIN, LOW);
+      motorSpeed(1, 0);
+      motorSpeed(2, 0);
+    }
+  }
+  if(String(topic) == TOPIC_CONTROL) {
+    if(msg == "stop") {
+      alarmActive = false; 
+      showStop();
+      digitalWrite(BUZZER_PIN, LOW);
+      motorSpeed(1, 0);
+      motorSpeed(2, 0);
+    }
+  }
+  if (strcmp(topic, TOPIC_CURRENT_TIME) == 0) {
+    // Expects payload like "14:35"
+    int hh, mm;
+    if (sscanf(msg.c_str(), "%d:%d", &hh, &mm) == 2) {
+      currentHH = hh;
+      currentMM = mm;
+      timeReceivedAt = millis();
+    }
+  }
+}
+
+void reconnect() {
+  int attempts = 0;
+  while(!client.connected() && attempts < 10) {
+    Serial.print("MQTT connect...");
+    if(client.connect("esp32", mqtt_user, mqtt_password)) {
+      Serial.println("OK");
+      client.subscribe(TOPIC_ALARM);
+      client.subscribe(TOPIC_CONTROL);
+      client.subscribe(TOPIC_CURRENT_TIME);
+    } else {
+      Serial.printf("fail rc=%d retry\n", client.state());
+      delay(2000);
+      attempts++;
+    }
+  }
+}
+
+// ======================= SETUP =======================
+void setup() {
+  Serial.begin(115200);
+
+  ledcAttach(escPin1, freq, resolution);
+  ledcAttach(escPin2, freq, resolution);
+
+  // Arm both ESCs at neutral 
+  //(note: must be neutral for 3 seconds before starting motors, as per delay at end of method)
+  motorSpeed(1, 0);
+  motorSpeed(2, 0);
+
+
+  // Segment pins
+  for(int i = 0; i < 8; i++) {
+    pinMode(segPins[i], OUTPUT);
+    digitalWrite(segPins[i], LOW);
+  }
+  // Digit pins (HIGH = off for common cathode)
+  for(int i = 0; i < 4; i++) {
+    pinMode(digPins[i], OUTPUT);
+    digitalWrite(digPins[i], HIGH);
+  }
+
+  // Multiplex timer — ESP32 core 3.x API
+  muxTimer = timerBegin(1000000);          // 1 MHz timebase
+  timerAttachInterrupt(muxTimer, &onMuxTimer);
+  timerAlarm(muxTimer, 2000, true, 0);     // fire every 2ms, auto-reload
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(STOP_BTN_PIN, INPUT_PULLUP);
+
+  connectWiFi();
+
+  client.setServer(mqtt_broker, 1883);
+  client.setCallback(callback);
+  reconnect();
+
+  startTime = millis();
+  showDashes();
+  delay(3000);
+}
+
+// ======================= LOOP =======================
+void loop() {
+  if(!client.connected()) reconnect();
+  client.loop();
+
+  // STOP button
+  if(digitalRead(STOP_BTN_PIN) == LOW) {
+    alarmActive = false;
+    showStop();
+    client.publish(TOPIC_CONTROL, "stop");
+    delay(400);
+  }
+
+  // Display current time from MQTT, ticking forward with millis()
+  if(!alarmActive) {
+    if(currentHH >= 0) {
+      // Advance time locally using millis() since last MQTT sync
+      unsigned long elapsed = (millis() - timeReceivedAt) / 1000;
+      int totalMins = currentMM + (elapsed / 60);
+      int totalHH   = (currentHH + totalMins / 60) % 24;
+      int totalMM   = totalMins % 60;
+      showTime(totalHH, totalMM);
+    } else {
+      // No time received yet — show dashes
+      showDashes();
+    }
+  }
+
+  delay(20);
+}
