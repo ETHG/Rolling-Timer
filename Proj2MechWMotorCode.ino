@@ -25,7 +25,6 @@ const int escPin2 = 19;
 const int freq = 50;       // 50 Hz for RC ESC
 const int resolution = 16; // duty 0..65535
 
-
 // ======================= WIFI / MQTT =======================
 const char *ssid          = "NetworkSpot";
 const char *password      = "passdog11!";
@@ -127,7 +126,6 @@ void showTime(int a, int b) {
   dispDP[0]=false; dispDP[1]=true; dispDP[2]=false; dispDP[3]=false;
 }
 
-
 // ======================= MOTOR FUNCS =======================
 // Accepts either:
 //   - Integer speed: -9 (full reverse) to 9 (full forward), 0 = neutral
@@ -199,6 +197,11 @@ void tickStiction(StictionState &s) {
 // ======================= STATE =======================
 unsigned long startTime;
 bool alarmActive = false;
+
+// For non-blocking STOP button debounce
+unsigned long stopBtnLastPress = 0;
+bool stopBtnPressed = false;
+const unsigned long stopBtnDebounceMs = 400;
 
 // ======================= WIFI CONNECT =======================
 void connectWiFi() {
@@ -316,7 +319,6 @@ void setup() {
   motorSpeed(1, 0);
   motorSpeed(2, 0);
 
-
   // Segment pins
   for(int i = 0; i < 8; i++) {
     pinMode(segPins[i], OUTPUT);
@@ -353,12 +355,21 @@ void loop() {
   if(!client.connected()) reconnect();
   client.loop();
 
-  // STOP button
+  // Tick stiction state machines for motors
+  tickStiction(stiction1);
+  tickStiction(stiction2);
+
+  // STOP button non-blocking debounce
   if(digitalRead(STOP_BTN_PIN) == LOW) {
-    alarmActive = false;
-    showStop();
-    client.publish(TOPIC_CONTROL, "stop");
-    delay(400);
+    if (!stopBtnPressed && (millis() - stopBtnLastPress >= stopBtnDebounceMs)) {
+      alarmActive = false;
+      showStop();
+      client.publish(TOPIC_CONTROL, "stop");
+      stopBtnLastPress = millis();
+      stopBtnPressed = true;
+    }
+  } else {
+    stopBtnPressed = false;
   }
 
   // Display current time from MQTT, ticking forward with millis()
@@ -376,5 +387,5 @@ void loop() {
     }
   }
 
-  delay(20);
+  // Removed delay(20) for fully non-blocking loop
 }
