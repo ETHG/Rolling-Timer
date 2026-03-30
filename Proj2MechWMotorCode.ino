@@ -20,10 +20,22 @@ const int DIG4 = 15;
 const int BUZZER_PIN   = 19;
 const int STOP_BTN_PIN = 23;
 
-const int escPin1 = 18;
-const int escPin2 = 19;
+const int escPin1 = 21;
+const int escPin2 = 32;
 const int freq = 50;       // 50 Hz for RC ESC
 const int resolution = 16; // duty 0..65535
+
+// ======================= STICTION STATE =======================
+// Non-blocking anti-stiction kick state machine.
+// When a stiction kick is needed, we record the pin, target us, and the
+// time the kick started. loop() calls tickStiction() each iteration.
+struct StictionState {
+  bool     active    = false;
+  int      pin       = 0;
+  int      targetUs  = 0;
+  unsigned long startMs = 0;
+};
+StictionState stiction1, stiction2;  // one per motor
 
 // ======================= WIFI / MQTT =======================
 const char *ssid          = "NetworkSpot";
@@ -47,7 +59,7 @@ unsigned long timeReceivedAt = 0;
 
 // ======================= FONT =======================
 const uint8_t DIGITS_FONT[10] = {
-  0b11111100,0b01100000,0b11011010,0b11110010,0b01100110,
+  0b11111100,0b01110000,0b11011010,0b11110010,0b01100110,
   0b10110110,0b10111110,0b11100000,0b11111110,0b11110110
 };
 
@@ -129,19 +141,45 @@ void showTime(int a, int b) {
 // ======================= MOTOR FUNCS =======================
 // Accepts either:
 //   - Integer speed: -9 (full reverse) to 9 (full forward), 0 = neutral
-//     maps to 1300us (-9), 1500us (0), 1700us (9)
-//   - Direct microseconds: 1300–1700 (detected when value is in that range)
+//     maps to 1300us (-9), 1500us (0), 1900us (9) for motor 1
+//     maps to 1300us (-9), 1500us (0), 1700us (9) for motor 2
+//   - Direct microseconds: 1300–1900 for motor 1, 1300–1700 for motor 2 
+//     (detected when value is in that range)
 void motorSpeed(int motor, int speedOrUs) {
   int us;
-  if (speedOrUs >= 1300 && speedOrUs <= 1700) {
-    // Treat as direct microsecond value
-    us = speedOrUs;
+  if (motor == 1) {
+    // Motor 1 can go up to 1900us
+    if (speedOrUs >= 1300 && speedOrUs <= 1900) {
+      // Treat as direct microsecond value
+      us = speedOrUs;
+    } else {
+      int speed = constrain(speedOrUs, -9, 9);
+      // Map -9 to 9 to 1300us to 1900us for motor 1
+      us = map(speed, -9, 9, 1300, 1900);
+    }
   } else {
-    int speed = constrain(speedOrUs, -9, 9);
-    us = map(speed, -9, 9, 1300, 1700);
+    // Motor 2 uses standard range
+    if (speedOrUs >= 1300 && speedOrUs <= 1700) {
+      // Treat as direct microsecond value
+      us = speedOrUs;
+    } else {
+      int speed = constrain(speedOrUs, -9, 9);
+      // Map -9 to 9 to 1300us to 1700us for motor 2
+      us = map(speed, -9, 9, 1300, 1700);
+    }
   }
+  
   int pin = (motor == 1) ? escPin1 : escPin2;
   writeMicroseconds(pin, us);
+  
+  // Debug output to serial monitor
+  Serial.print("Setting motor ");
+  Serial.print(motor);
+  Serial.print(" to ");
+  Serial.print(speedOrUs);
+  Serial.print(" (");
+  Serial.print(us);
+  Serial.println("us)");
 }
 
 void _ledcWriteUs(int pin, int us) {
@@ -166,18 +204,6 @@ void writeMicroseconds(int pin, int us) {
   }
 }
 
-// ======================= STICTION STATE =======================
-// Non-blocking anti-stiction kick state machine.
-// When a stiction kick is needed, we record the pin, target us, and the
-// time the kick started. loop() calls tickStiction() each iteration.
-struct StictionState {
-  bool     active    = false;
-  int      pin       = 0;
-  int      targetUs  = 0;
-  unsigned long startMs = 0;
-};
-StictionState stiction1, stiction2;  // one per motor
-
 void startStictionKick(StictionState &s, int pin, int kickUs, int targetUs) {
   s.active   = true;
   s.pin      = pin;
@@ -192,6 +218,74 @@ void tickStiction(StictionState &s) {
     _ledcWriteUs(s.pin, s.targetUs);
     s.active = false;
   }
+}
+
+// ======================= SERIAL COMMAND PROCESSING =======================
+void processSerialCommand(String command) {
+  command.trim(); // Remove any leading/trailing whitespace
+  
+  if (command.length() == 0) return; // Ignore empty commands
+  
+  // Print received command for debugging
+  Serial.print("Received command: ");
+  Serial.println(command);
+  
+  // Parse command: "motorSpeed <motor> <speed>"
+  if (command.startsWith("motorSpeed")) {
+    int firstSpace = command.indexOf(' ');
+    if (firstSpace == -1) {
+      Serial.println("Error: Invalid command format. Use: motorSpeed <motor> <speed>");
+      return;
+    }
+    
+    int secondSpace = command.indexOf(' ', firstSpace + 1);
+    if (secondSpace == -1) {
+      Serial.println("Error: Invalid command format. Use: motorSpeed <motor> <speed>");
+      return;
+    }
+    
+    String motorStr = command.substring(firstSpace + 1, secondSpace);
+    String speedStr = command.substring(secondSpace + 1);
+    
+    int motor = motorStr.toInt();
+    int speed = speedStr.toInt();
+    
+    if (motor < 1 || motor > 2) {
+      Serial.println("Error: Motor must be 1 or 2");
+      return;
+    }
+    
+    // Check if speed is in valid range
+    if (motor == 1) {
+      if ((speed < -9 || speed > 9) && (speed < 1300 || speed > 1900)) {
+        Serial.println("Warning: Speed outside normal ranges. Valid ranges for motor 1: -9 to 9 (speed) or 1300 to 1900 (microseconds)");
+      }
+    } else {
+      if ((speed < -9 || speed > 9) && (speed < 1300 || speed > 1700)) {
+        Serial.println("Warning: Speed outside normal ranges. Valid ranges for motor 2: -9 to 9 (speed) or 1300 to 1700 (microseconds)");
+      }
+    }
+    
+    motorSpeed(motor, speed);
+    return;
+  }
+  
+  // Help command
+  if (command == "help") {
+    Serial.println("Available commands:");
+    Serial.println("  motorSpeed <motor> <speed>  - Set motor speed (motor: 1 or 2)");
+    Serial.println("                                Motor 1: speed -9 to 9 or 1300-1900us");
+    Serial.println("                                Motor 2: speed -9 to 9 or 1300-1700us");
+    Serial.println("  help                       - Show this help");
+    Serial.println("Examples:");
+    Serial.println("  motorSpeed 1 0             - Set motor 1 to neutral");
+    Serial.println("  motorSpeed 1 9             - Set motor 1 to full forward (1900us)");
+    Serial.println("  motorSpeed 2 5             - Set motor 2 to half forward speed");
+    Serial.println("  motorSpeed 1 1900          - Set motor 1 to 1900 microseconds");
+    return;
+  }
+  
+  Serial.println("Unknown command. Type 'help' for available commands.");
 }
 
 // ======================= STATE =======================
@@ -252,7 +346,7 @@ void callback(char* topic, byte* payload, unsigned int length) {
       showAlarm();
       digitalWrite(BUZZER_PIN, HIGH);
       // TODO: Determine if we want more intresting motor logic
-      motorSpeed(1, 1);
+      motorSpeed(1, 1); //TODO: Test if 1 is enough to move vehicle at reasonable speed
       motorSpeed(2, 1);
     }
     if(msg == "off") {
@@ -347,6 +441,11 @@ void setup() {
 
   startTime = millis();
   showDashes();
+  
+  // Print welcome message and help
+  Serial.println("Motor Control Ready");
+  Serial.println("Send 'help' for available commands");
+  Serial.println("Motor 1 can now go up to 1900us!");
   delay(3000);
 }
 
@@ -370,6 +469,18 @@ void loop() {
     }
   } else {
     stopBtnPressed = false;
+  }
+  
+  // Process serial commands
+  static String serialInput = "";
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      processSerialCommand(serialInput);
+      serialInput = "";
+    } else {
+      serialInput += c;
+    }
   }
 
   // Display current time from MQTT, ticking forward with millis()
