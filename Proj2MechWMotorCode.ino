@@ -25,6 +25,10 @@ const int escPin2 = 32;
 const int freq = 50;       // 50 Hz for RC ESC
 const int resolution = 16; // duty 0..65535
 
+// ======================= SERIAL OUTPUT CONTROL =======================
+unsigned long lastSerialOutput = 0;
+const unsigned long serialOutputInterval = 100; // ms between serial outputs
+
 // ======================= STICTION STATE =======================
 // Non-blocking anti-stiction kick state machine.
 // When a stiction kick is needed, we record the pin, target us, and the
@@ -172,14 +176,14 @@ void motorSpeed(int motor, int speedOrUs) {
   int pin = (motor == 1) ? escPin1 : escPin2;
   writeMicroseconds(pin, us);
   
-  // Debug output to serial monitor
-  Serial.print("Setting motor ");
-  Serial.print(motor);
-  Serial.print(" to ");
-  Serial.print(speedOrUs);
-  Serial.print(" (");
-  Serial.print(us);
-  Serial.println("us)");
+  // Rate-limited debug output to prevent serial overflow
+  if (millis() - lastSerialOutput > serialOutputInterval) {
+    Serial.print("M");
+    Serial.print(motor);
+    Serial.print(":");
+    Serial.println(us);
+    lastSerialOutput = millis();
+  }
 }
 
 void _ledcWriteUs(int pin, int us) {
@@ -226,21 +230,24 @@ void processSerialCommand(String command) {
   
   if (command.length() == 0) return; // Ignore empty commands
   
-  // Print received command for debugging
-  Serial.print("Received command: ");
-  Serial.println(command);
+  // Rate-limited command feedback
+  if (millis() - lastSerialOutput > serialOutputInterval) {
+    Serial.print("Cmd: ");
+    Serial.println(command);
+    lastSerialOutput = millis();
+  }
   
   // Parse command: "motorSpeed <motor> <speed>"
   if (command.startsWith("motorSpeed")) {
     int firstSpace = command.indexOf(' ');
     if (firstSpace == -1) {
-      Serial.println("Error: Invalid command format. Use: motorSpeed <motor> <speed>");
+      Serial.println("Err: Format");
       return;
     }
     
     int secondSpace = command.indexOf(' ', firstSpace + 1);
     if (secondSpace == -1) {
-      Serial.println("Error: Invalid command format. Use: motorSpeed <motor> <speed>");
+      Serial.println("Err: Format");
       return;
     }
     
@@ -251,18 +258,18 @@ void processSerialCommand(String command) {
     int speed = speedStr.toInt();
     
     if (motor < 1 || motor > 2) {
-      Serial.println("Error: Motor must be 1 or 2");
+      Serial.println("Err: Motor 1/2");
       return;
     }
     
     // Check if speed is in valid range
     if (motor == 1) {
       if ((speed < -9 || speed > 9) && (speed < 1300 || speed > 1900)) {
-        Serial.println("Warning: Speed outside normal ranges. Valid ranges for motor 1: -9 to 9 (speed) or 1300 to 1900 (microseconds)");
+        Serial.println("Warn: Range 1:-9-9/1300-1900");
       }
     } else {
       if ((speed < -9 || speed > 9) && (speed < 1300 || speed > 1700)) {
-        Serial.println("Warning: Speed outside normal ranges. Valid ranges for motor 2: -9 to 9 (speed) or 1300 to 1700 (microseconds)");
+        Serial.println("Warn: Range 2:-9-9/1300-1700");
       }
     }
     
@@ -272,20 +279,14 @@ void processSerialCommand(String command) {
   
   // Help command
   if (command == "help") {
-    Serial.println("Available commands:");
-    Serial.println("  motorSpeed <motor> <speed>  - Set motor speed (motor: 1 or 2)");
-    Serial.println("                                Motor 1: speed -9 to 9 or 1300-1900us");
-    Serial.println("                                Motor 2: speed -9 to 9 or 1300-1700us");
-    Serial.println("  help                       - Show this help");
-    Serial.println("Examples:");
-    Serial.println("  motorSpeed 1 0             - Set motor 1 to neutral");
-    Serial.println("  motorSpeed 1 9             - Set motor 1 to full forward (1900us)");
-    Serial.println("  motorSpeed 2 5             - Set motor 2 to half forward speed");
-    Serial.println("  motorSpeed 1 1900          - Set motor 1 to 1900 microseconds");
+    Serial.println("Commands:");
+    Serial.println("motorSpeed <m> <s>");
+    Serial.println("m=1/2, s=-9-9 or us");
+    Serial.println("Ex: motorSpeed 1 9");
     return;
   }
   
-  Serial.println("Unknown command. Type 'help' for available commands.");
+  Serial.println("Unknown cmd. 'help'");
 }
 
 // ======================= STATE =======================
@@ -327,26 +328,31 @@ void connectWiFi() {
   // Connected — briefly flash dashes then clear
   showDashes();
   delay(500);
-  Serial.print("WiFi connected: ");
-  Serial.println(WiFi.localIP());
+  // Minimal WiFi connection message
+  Serial.println("WiFi OK");
 }
 
 // ======================= MQTT =======================
 
-//TODO: Why is there topic alarm and topic control that do the same thing? Work out parsing..
 void callback(char* topic, byte* payload, unsigned int length) {
   String msg;
   for(unsigned int i = 0; i < length; i++) msg += (char)payload[i];
 
-  Serial.printf("MQTT [%s] %s\n", topic, msg.c_str());
+  // Minimal MQTT debug - only show important messages
+  if (String(topic) == TOPIC_ALARM || String(topic) == TOPIC_CONTROL) {
+    if (millis() - lastSerialOutput > serialOutputInterval) {
+      Serial.print("MQTT:");
+      Serial.println(msg);
+      lastSerialOutput = millis();
+    }
+  }
 
   if(String(topic) == TOPIC_ALARM) {
     if(msg == "on")  {
       alarmActive = true;
       showAlarm();
       digitalWrite(BUZZER_PIN, HIGH);
-      // TODO: Determine if we want more intresting motor logic
-      motorSpeed(1, 1); //TODO: Test if 1 is enough to move vehicle at reasonable speed
+      motorSpeed(1, 1);
       motorSpeed(2, 1);
     }
     if(msg == "off") {
@@ -388,7 +394,10 @@ void reconnect() {
   if (millis() - lastAttempt < 2000) return;
 
   lastAttempt = millis();
-  Serial.print("MQTT connect...");
+  if (millis() - lastSerialOutput > serialOutputInterval) {
+    Serial.print("MQTT...");
+    lastSerialOutput = millis();
+  }
   if (client.connect("esp32", mqtt_user, mqtt_password)) {
     Serial.println("OK");
     client.subscribe(TOPIC_ALARM);
@@ -396,7 +405,7 @@ void reconnect() {
     client.subscribe(TOPIC_CURRENT_TIME);
     attempts = 0;
   } else {
-    Serial.printf("fail rc=%d retry\n", client.state());
+    Serial.printf("fail %d\n", client.state());
     attempts++;
   }
 }
@@ -409,7 +418,6 @@ void setup() {
   ledcAttach(escPin2, freq, resolution);
 
   // Arm both ESCs at neutral 
-  //(note: must be neutral for 3 seconds before starting motors, as per delay at end of method)
   motorSpeed(1, 0);
   motorSpeed(2, 0);
 
@@ -442,10 +450,8 @@ void setup() {
   startTime = millis();
   showDashes();
   
-  // Print welcome message and help
-  Serial.println("Motor Control Ready");
-  Serial.println("Send 'help' for available commands");
-  Serial.println("Motor 1 can now go up to 1900us!");
+  // Minimal startup message
+  Serial.println("Ready. Send 'help'");
   delay(3000);
 }
 
@@ -498,5 +504,10 @@ void loop() {
     }
   }
 
-  // Removed delay(20) for fully non-blocking loop
+  // Periodic serial flush to prevent buffer overflow
+  static unsigned long lastFlush = 0;
+  if (millis() - lastFlush > 1000) {
+    Serial.flush();
+    lastFlush = millis();
+  }
 }
